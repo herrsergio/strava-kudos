@@ -1,83 +1,139 @@
 # Strava Kudos
 
-This Python script automates the process of giving kudos to activities on your Strava feed. It uses Playwright to simulate a real user, logging in and interacting with the dashboard.
+A Python automation script that uses Playwright to log into Strava, scroll through your dashboard feed, and give kudos to un-kudosed activities.
 
 ## Features
 
--   **Automated Login**: Securely logs in using credentials stored in an environment file.
--   **Stealth Mode**: Uses `playwright-stealth` to evade basic bot detection.
--   **Headless Support**: Option to run in background (headless) or visible mode.
--   **Smart Interaction**: Handles cookie banners, scrolls through the feed, and intelligently clicks "Kudos" buttons only on activities you haven't already liked.
--   **Debug Support**: Captures screenshots and HTML dumps if errors occur to help with troubleshooting.
+- **Automated Login & Session Reuse**: Logs in with credentials from `.env` and saves browser state to `state.json` so subsequent runs go straight to `/dashboard` when the session is still valid.
+- **Stealth & Human-Like Pacing**: Uses `playwright-stealth`, randomized typing/click delays, and mouse movement before interactions. Media files are blocked to avoid player crashes.
+- **Iterative Infinite-Scroll Scanning**: Dynamically scrolls the dashboard feed to load older batches instead of doing a fixed number of scrolls, pinning each processed button in the DOM so lazy-loaded or re-rendered entries aren't skipped or double-counted.
+- **Accurate Kudos Detection**: Classifies each button using Strava's DOM attributes (`unfilled_kudos` + `Give kudos` / `Be the first to give kudos!` vs. `filled_kudos`), skips non-actionable `View all kudos` / disabled buttons, and dismisses stray portal overlays with `Escape` before retrying failed clicks.
+- **Configurable Stop Limits**: Bounds each run by scroll rounds, consecutive already-given activities, stalled scrolls, and an optional hard cap on kudos given.
+- **Dry-Run & Headless Modes**: Preview what would be kudosed without clicking (`--dry-run`) or run in the background (`--headless`).
+- **Logging & Debug Artifacts**: Logs per-activity actions, stop reasons, and a button-attribute breakdown to both stdout and a log file (`strava_kudos.log` by default), and saves screenshots/HTML dumps on errors.
 
 ## Prerequisites
 
--   Python 3.7+
--   Pip (Python Package Installer)
+- Python 3.9+
+- `pip`
 
 ## Installation
 
-1.  **Clone the repository** (or download the files):
-    ```bash
-    git clone https://github.com/herrsergio/strava-kudos
-    cd strava-kudos
-    ```
+1. **Clone the repository**:
+   ```bash
+   git clone https://github.com/herrsergio/strava-kudos
+   cd strava-kudos
+   ```
 
-2.  **Create a virtual environment** (recommended):
-    ```bash
-    python -m venv .venv
-    source .venv/bin/activate  # On Windows use: .venv\Scripts\activate
-    ```
+2. **Create and activate a virtual environment** (recommended):
+   ```bash
+   python -m venv .venv
+   source .venv/bin/activate  # On Windows: .venv\Scripts\activate
+   ```
 
-3.  **Install dependencies**:
-    ```bash
-    pip install -r requirements.txt
-    ```
+3. **Install dependencies**:
+   ```bash
+   pip install -r requirements.txt
+   ```
 
-4.  **Install Playwright browsers**:
-    ```bash
-    playwright install chromium
-    ```
+4. **Install Playwright's Chromium browser**:
+   ```bash
+   playwright install chromium
+   ```
 
 ## Configuration
 
-1.  Copy the template environment file to created your local configuration:
-    ```bash
-    cp .env.template .env
-    ```
+### Credentials (`.env`)
 
-2.  Open `.env` in a text editor and fill in your Strava credentials:
-    ```ini
-    STRAVA_EMAIL=your_email@example.com
-    STRAVA_PASSWORD=your_password
-    ```
+1. Copy the template file to create your local `.env`:
+   ```bash
+   cp .env.template .env
+   ```
+
+2. Fill in your Strava credentials:
+   ```ini
+   STRAVA_EMAIL=your_email@example.com
+   STRAVA_PASSWORD=your_password
+   ```
+
+### Feed Scanning & Limit Constants
+
+You can tune the limits directly at the top of [main.py](main.py):
+
+| Constant | Default | Description |
+| --- | --- | --- |
+| `MAX_KUDOS_PER_RUN` | `15` | Hard cap on kudos given per run (`None` for unlimited). |
+| `MAX_SCROLL_ATTEMPTS` | `15` | Maximum number of scroll rounds to load older feed batches. |
+| `MAX_CONSECUTIVE_ALREADY_GIVEN` | `15` | Stop after seeing this many already-kudosed entries in a row (`None` to disable). |
+| `MAX_STALLED_SCROLLS` | `3` | Stop after this many consecutive scrolls load no new content. |
+| `CLICK_TIMEOUT_MS` | `8000` | Per-click timeout in milliseconds (prevents long stalls on overlays). |
+| `SCROLL_WAIT_TIMEOUT_S` | `6.0` | Max seconds to poll for new feed items after each scroll. |
+| `SCROLL_POLL_INTERVAL_S` | `0.5` | Seconds between polls while waiting for feed growth. |
 
 ## Usage
 
-Run the main script:
+### CLI Options
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--headless` | Off (visible) | Run Chromium in headless mode for background/scheduled execution. |
+| `--dry-run` | Off | Scroll and classify kudos buttons without clicking them, then print a summary and attribute breakdown. |
+| `--log-file <path>` | `strava_kudos.log` | Path to the log file. |
+
+### Examples
+
+Run in visible mode (opens a browser window so you can watch or intervene manually if needed):
 
 ```bash
 python main.py
 ```
 
-By default, the script runs in **visible mode** (browser window opens) so you can see what's valid.
-
-To run in **headless mode** (background execution), use the `--headless` flag:
+Preview what the script finds and would kudos without clicking anything:
 
 ```bash
-python main.py --headless
+python main.py --dry-run --headless
 ```
 
-The script will:
-1.  Launch a browser window (visible mode).
-2.  Navigate to Strava and log in.
-3.  Scroll through your feed.
-4.  Give kudos to recent activities.
+Run in the background with a custom log file:
+
+```bash
+python main.py --headless --log-file cron.log
+```
+
+### How It Works
+
+1. Launches Chromium with stealth flags and loads `state.json` if it exists.
+2. Opens `/dashboard` directly if the saved session is valid; otherwise runs the login flow (handling cookie banners and retries) and saves `state.json`.
+3. Waits for `.dashboard-mfe` and at least one `button[data-testid="kudos_button"]` to render.
+4. Iteratively classifies and processes unseen kudos buttons, scrolling to load more feed batches until one of the stop limits is reached.
+5. Logs a summary (total seen, given / would-give, already given, skipped, failed, scroll rounds, and stop reason) along with a breakdown of observed button attributes.
+
+### Scheduling with Cron (Optional)
+
+Example cron entry to run every few hours using the virtual environment:
+
+```cron
+0 */3 * * * cd /path/to/strava-kudos && .venv/bin/python main.py --headless --log-file cron.log
+```
+
+> **Tip:** Run `python main.py` in visible mode once first so `state.json` is populated with a valid session before scheduling headless runs.
 
 ## Troubleshooting
 
-If the script fails, check the generated debug files:
--   `error_page.png` / `login_failed.png`: Screenshots of where the script got stuck.
--   `debug_page.html` / `empty_feed_debug.html`: HTML dumps of the page state.
--   `*.log`: Check any generated log files.
+If a run fails or finds no activities, check these generated files:
 
+- **Logs**: `strava_kudos.log` (or the path passed to `--log-file`) contains full action logs, browser console warnings, and page errors.
+- **Screenshots**:
+  - `error.png`: General unhandled error screenshot.
+  - `error_page_attempt_1.png`–`3.png`: Unexpected login error retries.
+  - `login_failed.png` / `login_error.png`: Failures during password submission.
+- **HTML dumps**:
+  - `debug_page.html`: Page HTML when the password field isn't found or login times out.
+  - `feed_load_fail.html`: Page HTML when `.dashboard-mfe` or kudos buttons fail to appear.
+  - `empty_feed_debug.html`: Page HTML when zero kudos buttons are found at scan start.
+
+On an unhandled exception, the script keeps the browser open for **300 seconds** so you can log in manually (in visible mode) and saves `state.json` afterward.
+
+If Strava changes its UI and buttons stop being recognized, run with `--dry-run` and check the `Button attribute breakdown:` section in the log to see the current `title`, `svg data-testid`, and `aria-pressed` values.
+
+> **Disclaimer:** Automating interactions with Strava may violate their Terms of Service. Use responsibly and keep `MAX_KUDOS_PER_RUN` conservative.
