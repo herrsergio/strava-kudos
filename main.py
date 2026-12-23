@@ -14,6 +14,40 @@ load_dotenv()
 EMAIL = os.getenv("STRAVA_EMAIL")
 PASSWORD = os.getenv("STRAVA_PASSWORD")
 
+# Feed scanning and kudos limits
+MAX_SCROLL_ATTEMPTS = 15            # Max scroll rounds to load older feed batches
+MAX_CONSECUTIVE_ALREADY_GIVEN = 15  # Stop after this many already-kudosed entries in a row (None to disable)
+MAX_STALLED_SCROLLS = 3             # Stop after this many consecutive scrolls load no new content
+MAX_KUDOS_PER_RUN = 15            # Optional hard cap on kudos given per run (e.g., 15)
+CLICK_TIMEOUT_MS = 8000             # Per-click timeout to avoid 30s stalls on overlays
+SCROLL_WAIT_TIMEOUT_S = 6.0         # Max seconds to wait for new feed items after scrolling
+SCROLL_POLL_INTERVAL_S = 0.5        # Poll interval while waiting for feed growth
+
+
+def wait_for_feed(page):
+    """Wait for the Strava dashboard feed and at least one kudos button to render."""
+    try:
+        logging.info("Waiting for feed container...")
+        try:
+            page.wait_for_load_state("networkidle", timeout=15000)
+        except Exception:
+            logging.info("networkidle wait timed out; continuing to check feed container.")
+
+        page.wait_for_selector(".dashboard-mfe", timeout=15000)
+        time.sleep(2)  # Allow React to finish hydrating
+
+        feed_html = page.inner_html(".dashboard-mfe")
+        if not feed_html.strip():
+            logging.error("CRITICAL: .dashboard-mfe is empty! React failed to render.")
+
+        page.wait_for_selector('button[data-testid="kudos_button"]', timeout=15000)
+        return True
+    except Exception as e:
+        logging.warning(f"Warning: Feed might not have loaded correctly: {e}")
+        with open("feed_load_fail.html", "w", encoding="utf-8") as f:
+            f.write(page.content())
+        return False
+
 
 def setup_logging(log_file):
     # Create a custom logger
@@ -240,28 +274,8 @@ def login(page, retry_count=0):
 
         logging.info("Successfully logged in!")
 
-        try:
-            # Debug: Listen for console logs - Moved to main()
-
-            logging.info(f"User Agent: {page.evaluate('navigator.userAgent')}")
-
-            # Wait for the feed to load
-            logging.info("Waiting for feed container...")
-            page.wait_for_load_state("networkidle", timeout=15000)
-            page.wait_for_selector(".dashboard-mfe", timeout=15000)
-            # Wait a bit more for React to hydrate
-            time.sleep(5)
-
-            # Check if the feed container has content
-            feed_html = page.inner_html(".dashboard-mfe")
-            if not feed_html.strip():
-                logging.error("CRITICAL: .dashboard-mfe is empty! React failed to render.")
-
-            page.wait_for_selector('button[data-testid="kudos_button"]', timeout=15000)
-        except Exception as e:
-            logging.warning(f"Warning: Feed might not have loaded correctly: {e}")
-            with open("feed_load_fail.html", "w", encoding="utf-8") as f:
-                f.write(page.content())
+        logging.info(f"User Agent: {page.evaluate('navigator.userAgent')}")
+        wait_for_feed(page)
 
     except TimeoutError:
         logging.error("Password field not found or login failed. Dumping page content.")
@@ -274,62 +288,310 @@ def login(page, retry_count=0):
         page.screenshot(path="login_error.png")
         raise
 
-def give_kudos(page):
-    logging.info("Scanning feed for activities...")
-    # Scroll down a bit to load more activities
-    time.sleep(2)
-    for _ in range(3):
-        page.mouse.wheel(0, 1000)
-        time.sleep(random.uniform(1.0, 2.0))
+def classify_kudos_button(button):
+    """Inspect a kudos button in one evaluate call and return (status, info)."""
+    info = button.evaluate("""(el) => {
+        const svg = el.querySelector('svg');
+        return {
+            title: (el.getAttribute('title') || '').trim(),
+            ariaLabel: (el.getAttribute('aria-label') || '').trim(),
+            ariaPressed: el.getAttribute('aria-pressed'),
+            disabled: !!el.disabled,
+            svgTestId: svg ? (svg.getAttribute('data-testid') || '') : '',
+            html: el.innerHTML || '',
+        };
+    }""")
+    title_lower = info["title"].lower()
+    aria_lower = info["ariaLabel"].lower()
+    svg_id = info["svgTestId"].lower()
 
-    # Select all unclicked kudos buttons
-    # Note: Selectors might change, need to be robust.
-    # Usually buttons with 'fill-orange-brand' are already clicked (or similar class).
-    # Unclicked often have a specific test-id or class.
-    # Strava uses SVG icons for kudos.
+    # Already given indicators (current Strava DOM + legacy fill-orange fallback)
+    if (
+        svg_id == "filled_kudos"
+        or "fill-orange" in info["html"]
+        or info["ariaPressed"] == "true"
+    ):
+        return "already_given", info
 
-    # Strategy: Look for buttons that are "kudos" buttons and not yet filled.
-    # This selector targets the button that contains the empty kudos icon.
-    # Adjust selector based on inspection if needed.
+    # Buttons that open the kudos modal/list instead of giving kudos, or are disabled
+    if info["disabled"] or "view all kudos" in title_lower:
+        return "not_actionable", info
 
-    # Common selector for kudos button: [data-testid="kudos_button"]
-    # If it has        # Re-query buttons after scroll
-    kudos_buttons = page.locator('button[data-testid="kudos_button"]')
-    count = kudos_buttons.count()
-    logging.info(f"Found {count} potential kudos buttons on page.")
+    # Explicitly actionable buttons
+    if (
+        "give kudos" in title_lower
+        or "first to give kudos" in title_lower
+        or "give kudos" in aria_lower
+        or svg_id == "unfilled_kudos"
+    ):
+        return "actionable", info
 
-    if count == 0:
-        logging.warning("Warning: No kudos buttons found. Dumping page to empty_feed_debug.html")
+    return "unknown", info
+
+
+def dismiss_overlays(page):
+    """Dismiss Strava base-ui portal popovers/modals that can intercept clicks."""
+    try:
+        if page.locator("[data-base-ui-portal]").count() > 0:
+            logging.info("Detected overlay portal; pressing Escape to dismiss...")
+            page.keyboard.press("Escape")
+            time.sleep(0.3)
+    except Exception:
+        pass
+
+
+def scroll_for_more(page, prev_height, prev_total):
+    """Scroll to the bottom of the feed and poll until new content loads or times out."""
+    # Move mouse into the feed container so wheel events never fire at (0, 0)
+    try:
+        feed = page.locator(".dashboard-mfe")
+        box = feed.bounding_box() if feed.count() > 0 else None
+        if box:
+            page.mouse.move(box["x"] + box["width"] / 2, min(box["y"] + box["height"] / 2, 500))
+        else:
+            page.mouse.move(640, 360)
+    except Exception:
+        pass
+
+    # Scroll the last feed entry into view if present, then jump to bottom and nudge wheel
+    try:
+        entries = page.locator('[data-testid="web-feed-entry"]')
+        if entries.count() > 0:
+            entries.last.scroll_into_view_if_needed(timeout=3000)
+    except Exception:
+        pass
+
+    try:
+        page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+    except Exception:
+        pass
+
+    try:
+        page.mouse.wheel(0, 1200)
+    except Exception:
+        pass
+
+    deadline = time.monotonic() + SCROLL_WAIT_TIMEOUT_S
+    new_height = prev_height
+    new_total = prev_total
+    while time.monotonic() < deadline:
+        time.sleep(SCROLL_POLL_INTERVAL_S)
+        try:
+            new_height = page.evaluate("document.body.scrollHeight")
+            new_total = page.locator('button[data-testid="kudos_button"]').count()
+        except Exception:
+            break
+        if new_height > prev_height or new_total > prev_total:
+            return new_height, new_total, True
+
+    return new_height, new_total, False
+
+
+def give_kudos(
+    page,
+    dry_run=False,
+    max_kudos=MAX_KUDOS_PER_RUN,
+    max_scroll_attempts=MAX_SCROLL_ATTEMPTS,
+    max_consecutive_already_given=MAX_CONSECUTIVE_ALREADY_GIVEN,
+    max_stalled_scrolls=MAX_STALLED_SCROLLS,
+):
+    mode_label = "[DRY RUN] " if dry_run else ""
+    logging.info(
+        f"{mode_label}Scanning feed for activities "
+        f"(max_scroll_attempts={max_scroll_attempts}, "
+        f"max_consecutive_already_given={max_consecutive_already_given}, "
+        f"max_stalled_scrolls={max_stalled_scrolls}, "
+        f"max_kudos={max_kudos})..."
+    )
+
+    unseen_selector = 'button[data-testid="kudos_button"]:not([data-kudos-bot-seen="1"])'
+    all_selector = 'button[data-testid="kudos_button"]'
+
+    total_seen = 0
+    kudos_given = 0
+    would_give = 0
+    already_given = 0
+    not_actionable = 0
+    unknown_count = 0
+    failed_count = 0
+    consecutive_already_given = 0
+    scroll_attempts = 0
+    stalled_scrolls = 0
+    stop_reason = "completed"
+    attr_breakdown = {}
+
+    if page.locator(all_selector).count() == 0:
+        logging.warning("Warning: No kudos buttons found initially. Dumping page to empty_feed_debug.html")
         with open("empty_feed_debug.html", "w", encoding="utf-8") as f:
             f.write(page.content())
 
-    kudos_given = 0
-    for i in range(count):
-        button = kudos_buttons.nth(i)
+    while True:
+        unseen_buttons = page.locator(unseen_selector)
+        batch_count = unseen_buttons.count()
+
+        if batch_count > 0:
+            logging.info(
+                f"{mode_label}Scroll round {scroll_attempts}: "
+                f"processing {batch_count} newly discovered kudos buttons "
+                f"(seen so far: {total_seen})."
+            )
+
+            for _ in range(batch_count):
+                if max_kudos is not None and (would_give if dry_run else kudos_given) >= max_kudos:
+                    stop_reason = f"reached max_kudos ({max_kudos})"
+                    break
+
+                current_unseen = page.locator(unseen_selector)
+                if current_unseen.count() == 0:
+                    break
+
+                total_seen += 1
+                idx = total_seen
+
+                try:
+                    # Mark and pin this exact element so lazy Playwright locators never shift
+                    current_unseen.first.evaluate(
+                        "(el, id) => {"
+                        " el.setAttribute('data-kudos-bot-seen', '1');"
+                        " el.setAttribute('data-kudos-bot-id', String(id));"
+                        "}",
+                        idx,
+                    )
+                    button = page.locator(
+                        f'button[data-testid="kudos_button"][data-kudos-bot-id="{idx}"]'
+                    )
+                    status, info = classify_kudos_button(button)
+                    attr_key = (
+                        f"title={info['title'] or '<empty>'}"
+                        f" | svg={info['svgTestId'] or '<none>'}"
+                        f" | pressed={info['ariaPressed']}"
+                    )
+                    attr_breakdown[attr_key] = attr_breakdown.get(attr_key, 0) + 1
+
+                    if status == "already_given":
+                        already_given += 1
+                        consecutive_already_given += 1
+                        logging.info(
+                            f"{mode_label}Activity {idx}: Kudos already given "
+                            f"(consecutive: {consecutive_already_given}, {attr_key})."
+                        )
+                        if (
+                            max_consecutive_already_given is not None
+                            and consecutive_already_given >= max_consecutive_already_given
+                        ):
+                            stop_reason = (
+                                f"reached max_consecutive_already_given "
+                                f"({max_consecutive_already_given})"
+                            )
+                            break
+                        continue
+
+                    if status == "not_actionable":
+                        not_actionable += 1
+                        logging.info(
+                            f"{mode_label}Activity {idx}: Skipping non-actionable button ({attr_key})."
+                        )
+                        continue
+
+                    if status == "unknown":
+                        unknown_count += 1
+                        logging.warning(
+                            f"{mode_label}Activity {idx}: Skipping unrecognized kudos button ({attr_key})."
+                        )
+                        continue
+
+                    # Actionable button
+                    consecutive_already_given = 0
+                    button.scroll_into_view_if_needed(timeout=CLICK_TIMEOUT_MS)
+
+                    if dry_run:
+                        would_give += 1
+                        logging.info(f"[DRY RUN] Activity {idx}: Would give kudos ({attr_key}).")
+                        continue
+
+                    time.sleep(random.uniform(0.5, 1.0))
+                    try:
+                        button.click(timeout=CLICK_TIMEOUT_MS)
+                    except Exception as first_err:
+                        logging.warning(
+                            f"Activity {idx}: Initial click failed ({first_err}). "
+                            "Dismissing overlays and retrying once..."
+                        )
+                        dismiss_overlays(page)
+                        button.scroll_into_view_if_needed(timeout=CLICK_TIMEOUT_MS)
+                        button.click(timeout=CLICK_TIMEOUT_MS)
+
+                    logging.info(f"Activity {idx}: Gave kudos!")
+                    kudos_given += 1
+                    time.sleep(random.uniform(0.5, 1.5))  # Random delay between clicks
+
+                except Exception as e:
+                    failed_count += 1
+                    logging.error(f"{mode_label}Error processing activity {idx}: {e}")
+                    dismiss_overlays(page)
+
+            if stop_reason != "completed":
+                break
+            continue
+
+        # No unseen buttons left in the current DOM; try scrolling for more
+        if scroll_attempts >= max_scroll_attempts:
+            stop_reason = f"reached max_scroll_attempts ({max_scroll_attempts})"
+            break
+
+        if stalled_scrolls >= max_stalled_scrolls:
+            stop_reason = f"no new activities loaded after {max_stalled_scrolls} stalled scrolls"
+            break
+
+        scroll_attempts += 1
         try:
-            # Check if already given (look for filled icon inside or class on button)
-            # This is a heuristic; might need adjustment based on actual DOM
-            if "fill-orange" in button.inner_html():
-                logging.info(f"Activity {i+1}: Kudos already given.")
-                continue
-
-            # Scroll into view
-            button.scroll_into_view_if_needed()
-            time.sleep(random.uniform(0.5, 1.0))
-
-            button.click()
-            logging.info(f"Activity {i+1}: Gave kudos!")
-            kudos_given += 1
-            time.sleep(random.uniform(0.5, 1.5)) # Random delay between clicks
-
+            prev_height = page.evaluate("document.body.scrollHeight")
+            prev_total = page.locator(all_selector).count()
         except Exception as e:
-            logging.error(f"Error giving kudos to activity {i+1}: {e}")
+            stop_reason = f"failed reading page scroll state: {e}"
+            break
 
-    logging.info(f"Finished! Gave {kudos_given} new kudos.")
+        logging.info(
+            f"{mode_label}Scrolling for more activities "
+            f"(round {scroll_attempts}/{max_scroll_attempts}, "
+            f"height={prev_height}, buttons={prev_total})..."
+        )
+        new_height, new_total, loaded_more = scroll_for_more(page, prev_height, prev_total)
+        height_delta = new_height - prev_height
+        button_delta = new_total - prev_total
+
+        if loaded_more:
+            stalled_scrolls = 0
+            logging.info(
+                f"{mode_label}Scroll round {scroll_attempts} loaded more content "
+                f"(height +{height_delta}px, buttons +{button_delta}, total={new_total})."
+            )
+            time.sleep(random.uniform(0.8, 1.5))
+        else:
+            stalled_scrolls += 1
+            logging.info(
+                f"{mode_label}Scroll round {scroll_attempts} stalled "
+                f"({stalled_scrolls}/{max_stalled_scrolls}, "
+                f"height={new_height}, total={new_total})."
+            )
+
+    logging.info(
+        f"{mode_label}Finished! Stop reason: {stop_reason}. "
+        f"Summary: seen={total_seen}, "
+        f"{'would_give=' + str(would_give) if dry_run else 'given=' + str(kudos_given)}, "
+        f"already_given={already_given}, not_actionable={not_actionable}, "
+        f"unknown={unknown_count}, failed={failed_count}, "
+        f"scroll_rounds={scroll_attempts}."
+    )
+    if attr_breakdown:
+        logging.info(f"{mode_label}Button attribute breakdown:")
+        for key, count in sorted(attr_breakdown.items(), key=lambda kv: (-kv[1], kv[0])):
+            logging.info(f"  {count}x {key}")
 
 def main():
     parser = argparse.ArgumentParser(description="Strava Kudos Script")
     parser.add_argument("--headless", action="store_true", help="Run in headless mode")
+    parser.add_argument("--dry-run", action="store_true", help="Scroll and log kudos buttons without clicking them")
     parser.add_argument("--log-file", default="strava_kudos.log", help="Path to the log file (default: strava_kudos.log)")
     args = parser.parse_args()
 
@@ -388,6 +650,7 @@ def main():
                 time.sleep(3)
                 if "Log In" not in page.title() and "Login" not in page.title() and page.url.endswith("/dashboard"):
                      logging.info("Session is valid! Skipping login.")
+                     wait_for_feed(page)
                 else:
                      logging.info("Session expired or invalid. Proceeding to login.")
                      login(page)
@@ -398,7 +661,7 @@ def main():
             logging.info(f"Saving session to {state_file}...")
             context.storage_state(path=state_file)
             
-            give_kudos(page)
+            give_kudos(page, dry_run=args.dry_run)
 
             # Finished successfully
             logging.info("Process completed successfully.")
