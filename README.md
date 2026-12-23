@@ -56,6 +56,8 @@ A Python automation script that uses Playwright to log into Strava, scroll throu
    STRAVA_PASSWORD=your_password
    ```
 
+> **Important (Login Method):** Strava's login page now defaults to sending a one-time verification code to your registered email, while still offering an option to log in with a password. **Do not enable or switch to email-code login** on your account — once enabled, you will need to raise a support ticket with Strava to re-enable password login. This script expects password login and automatically selects **"Use password instead"** / **"Log in with password"** during login.
+
 ### Feed Scanning & Limit Constants
 
 You can tune the limits directly at the top of [main.py](main.py):
@@ -103,7 +105,7 @@ python main.py --headless --log-file cron.log
 ### How It Works
 
 1. Launches Chromium with stealth flags and loads `state.json` if it exists.
-2. Opens `/dashboard` directly if the saved session is valid; otherwise runs the login flow (handling cookie banners and retries) and saves `state.json`.
+2. Opens `/dashboard` directly if the saved session is valid; otherwise runs the login flow (handling cookie banners, selecting **"Use password instead"** / **"Log in with password"** rather than the email verification code option, and retrying on errors) and saves `state.json`.
 3. Waits for `.dashboard-mfe` and at least one `button[data-testid="kudos_button"]` to render.
 4. Iteratively classifies and processes unseen kudos buttons, scrolling to load more feed batches until one of the stop limits is reached.
 5. Logs a summary (total seen, given / would-give, already given, skipped, failed, scroll rounds, and stop reason) along with a breakdown of observed button attributes.
